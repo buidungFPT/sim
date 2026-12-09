@@ -1,0 +1,44 @@
+# SIM Manager – phần mềm quản lý SIM số đẹp (MVP)
+
+Ứng dụng web Flask + SQLite dành cho công ty chủ quản và hai đại lý. Có phân quyền dữ liệu theo đại lý, cấp SIM theo đợt/kỳ, đại lý ghi nhận SIM bán, lưu khách hàng, tính hoa hồng theo tỷ lệ cấu hình, ghi nhận đặt cọc/phí vận hành, báo cáo và xuất CSV mở được bằng Excel.
+
+## Chạy trên Windows
+1. Cài Python 3.10 trở lên.
+2. Giải nén thư mục dự án.
+3. Mở CMD/PowerShell tại thư mục `sim_manager`.
+4. Chạy:
+   ```powershell
+   py -m venv .venv
+   .venv\Scripts\activate
+   pip install -r requirements.txt
+   python app.py
+   ```
+5. Mở `http://127.0.0.1:5000`.
+
+## Tài khoản demo
+- Công ty: `admin` / `Admin@12345`
+- Đại lý 01: `daily01` / `Daily01@123`
+- Đại lý 02: `daily02` / `Daily02@123`
+
+**Đổi mật khẩu và SECRET_KEY trước khi triển khai thật.** Tài khoản demo chỉ để kiểm thử ban đầu.
+
+## Luồng sử dụng
+1. Đăng nhập admin, vào Kho SIM và thêm SIM vào kho (hoặc nhập số SIM mới trực tiếp ở màn hình cấp đợt).
+2. Vào Đợt cấp SIM, chọn đại lý, kỳ, ngày cấp và dán danh sách SIM (mỗi số một dòng). SIM mới được tạo và gán; SIM đã tồn tại chỉ được cấp nếu đang ở trạng thái `in_stock`.
+3. Đại lý đăng nhập, chỉ thấy SIM được cấp cho mình; mở SIM và chọn “Ghi nhận bán”, nhập khách hàng và giá bán.
+4. Công ty cấu hình tỷ lệ hoa hồng tại Quản lý đại lý. Hoa hồng mỗi SIM được tính bằng giá bán × tỷ lệ %.
+5. Công ty ghi nhận đặt cọc/phí vận hành trong mục Tài chính. Có thể xuất CSV tương thích Excel.
+
+## Ghi chú phạm vi và bảo mật
+- Truy vấn SIM/khách hàng/đợt/báo cáo được giới hạn theo `agency_id` ở phía máy chủ; không dựa vào việc ẩn giao diện.
+- Đây là MVP khởi đầu, chưa phải bản production. Trước khi đưa lên Internet cần bổ sung HTTPS, CSRF protection, giới hạn đăng nhập, quy trình đổi/reset mật khẩu, sao lưu tự động, quản lý phiên và kiểm thử bảo mật độc lập.
+- Dữ liệu khách hàng/CCCD là dữ liệu cá nhân. Chỉ thu thập trường cần thiết, giới hạn người truy cập, quy định thời hạn lưu trữ và tuân thủ pháp luật bảo vệ dữ liệu cá nhân.
+- Xuất báo cáo hiện dùng CSV UTF-8 BOM để Excel mở tiếng Việt tốt; có thể nâng cấp thành XLSX ở giai đoạn tiếp theo.
+- Trường hoa hồng đang tính theo tỷ lệ phần trăm doanh thu SIM. Nếu thỏa thuận thực tế là chia 2/3 hoa hồng nhà mạng trả, cần bổ sung số hoa hồng nhà mạng theo từng SIM/kỳ và quy tắc chia riêng; không nên mặc định đó là 66,67% giá bán SIM.
+
+## Chạy production tham khảo
+Cài dependencies rồi chạy:
+```bash
+waitress-serve --host=0.0.0.0 --port=5000 app:app
+```
+Đặt biến môi trường `SECRET_KEY` đủ mạnh và `SIM_DB` trỏ tới nơi lưu DB bền vững. Nên đặt sau reverse proxy có HTTPS.
