@@ -16,7 +16,7 @@
 5. Mở `http://127.0.0.1:5000`.
 
 ## Tài khoản demo
-- Công ty: `admin` / `Admin@12345`
+- Công ty: `admin` / `admin123@`
 - Đại lý 01: `daily01` / `Daily01@123`
 - Đại lý 02: `daily02` / `Daily02@123`
 

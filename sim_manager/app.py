@@ -1,11 +1,13 @@
-import os, csv, io, sqlite3
+import os, csv, io, sqlite3, tempfile
 from datetime import datetime, date
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, session, flash, Response, abort
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB = os.environ.get('SIM_DB', os.path.join(BASE, 'sim_manager.db'))
+# Serverless hosts (e.g. Vercel) mount the code read-only; fall back to the temp dir there.
+# Data in the temp dir is NOT persistent - set SIM_DB to durable storage for real use.
+DB = os.environ.get('SIM_DB', os.path.join(BASE if os.access(BASE, os.W_OK) else tempfile.gettempdir(), 'sim_manager.db'))
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'CHANGE-THIS-SECRET-KEY-BEFORE-DEPLOYMENT')
 
@@ -30,7 +32,7 @@ def init_db():
     if not con.execute('SELECT id FROM users LIMIT 1').fetchone():
         con.execute("INSERT INTO agencies(name,commission_rate,deposit,monthly_fee) VALUES ('Đại lý 01',0,25000000,5000000)")
         con.execute("INSERT INTO agencies(name,commission_rate,deposit,monthly_fee) VALUES ('Đại lý 02',0,25000000,5000000)")
-        con.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?, 'admin')",('admin',generate_password_hash('Admin@12345')))
+        con.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?, 'admin')",('admin',generate_password_hash('admin123@')))
         con.execute("INSERT INTO users(username,password_hash,role,agency_id) VALUES (?,?, 'agency',1)",('daily01',generate_password_hash('Daily01@123')))
         con.execute("INSERT INTO users(username,password_hash,role,agency_id) VALUES (?,?, 'agency',2)",('daily02',generate_password_hash('Daily02@123')))
     con.commit(); con.close()
