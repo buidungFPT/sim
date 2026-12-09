@@ -15,6 +15,9 @@
    ```
 5. Mở `http://127.0.0.1:5000`.
 
+## Chạy kiểm thử
+Tại thư mục `sim_manager`: `python -m unittest discover -s tests -v` (không cần cài thêm thư viện).
+
 ## Tài khoản demo
 - Công ty: `admin` / `admin123@`
 - Đại lý 01: `daily01` / `Daily01@123`

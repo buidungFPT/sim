@@ -1,7 +1,7 @@
-import os, csv, io, sqlite3, tempfile
-from datetime import datetime, date
+import os, csv, io, re, math, sqlite3, tempfile
+from datetime import datetime, date, timedelta, timezone
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, session, flash, Response, abort
+from flask import Flask, render_template, request, redirect, url_for, session, flash, Response, abort, g, has_app_context
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +25,14 @@ def db():
     con = sqlite3.connect(DB)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA foreign_keys=ON')
+    if has_app_context(): g.setdefault('_dbs', []).append(con)
     return con
+
+@app.teardown_appcontext
+def close_dbs(exc):
+    # A connection left open after an error keeps its write lock ("database is locked" for everyone after).
+    # Close every connection of the request; closing rolls back anything not committed.
+    for con in g.pop('_dbs', []): con.close()
 
 def init_db():
     con=db()
@@ -67,7 +74,47 @@ def admin_required(fn):
     return wrap
 
 def log(action, detail=''):
-    u=current_user(); con=db(); con.execute('INSERT INTO audit_logs(user_id,action,detail,created_at) VALUES(?,?,?,?)',(u['id'] if u else None,action,detail,datetime.now().isoformat(timespec='seconds'))); con.commit(); con.close()
+    u=current_user(); con=db(); con.execute('INSERT INTO audit_logs(user_id,action,detail,created_at) VALUES(?,?,?,?)',(u['id'] if u else None,action,detail,now_iso())); con.commit(); con.close()
+
+# Servers (Vercel) run in UTC; all business times are Vietnam time (UTC+7, no DST).
+VN_TZ = timezone(timedelta(hours=7))
+def now(): return datetime.now(VN_TZ).replace(tzinfo=None)
+def now_iso(): return now().isoformat(timespec='seconds')
+def today(): return now().date()
+
+class BadInput(ValueError):
+    """Invalid form input; the message is shown to the user."""
+
+def num(field, label, default=0.0, lo=0.0, hi=None, required=False):
+    raw = request.form.get(field, '').strip()
+    if raw == '':
+        if required: raise BadInput(f'Vui lòng nhập {label}.')
+        return default
+    try: v = float(raw)
+    except ValueError: raise BadInput(f'{label} không hợp lệ.')
+    if not math.isfinite(v) or v < lo or (hi is not None and v > hi):
+        raise BadInput(f'{label} phải từ {lo:g}' + (f' đến {hi:g}.' if hi is not None else ' trở lên.'))
+    return v
+
+def int_field(field, label):
+    try: return int(request.form.get(field, ''))
+    except ValueError: raise BadInput(f'{label} không hợp lệ.')
+
+def norm_phone(raw):
+    phone = re.sub(r'[\s.\-]', '', raw or '')
+    if not (phone.isdigit() and 8 <= len(phone) <= 15): raise BadInput(f'Số SIM "{(raw or "").strip()}" không hợp lệ (chỉ gồm 8-15 chữ số).')
+    return phone
+
+def date_field(field, label):
+    raw = request.form.get(field, '').strip()
+    if not raw: return today().isoformat()
+    try: return date.fromisoformat(raw).isoformat()
+    except ValueError: raise BadInput(f'{label} không hợp lệ.')
+
+def get_agency(con, agency_id):
+    a = con.execute('SELECT * FROM agencies WHERE id=?', (agency_id,)).fetchone()
+    if not a: raise BadInput('Đại lý không tồn tại.')
+    return a
 
 def agency_filter(alias='s'):
     u=current_user()
@@ -102,9 +149,9 @@ def dashboard():
     stock=con.execute("SELECT COUNT(*) n FROM sims s WHERE status IN ('in_stock','assigned','selling')"+clause,params).fetchone()['n']
     revenue=con.execute("SELECT COALESCE(SUM(sale_price),0) n FROM sims s WHERE status='sold'"+clause,params).fetchone()['n']
     if u['role']=='admin':
-        agencies=con.execute('SELECT a.*, (SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id) sim_count, (SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id AND s.status="sold") sold_count FROM agencies a ORDER BY id').fetchall()
+        agencies=con.execute("SELECT a.*, (SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id) sim_count, (SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id AND s.status='sold') sold_count FROM agencies a ORDER BY id").fetchall()
     else: agencies=[]
-    recent=con.execute('SELECT s.*,a.name agency_name FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id WHERE 1=1'+clause+' ORDER BY s.id DESC LIMIT 12',params).fetchall()
+    recent=con.execute('SELECT s.*,a.name agency_name,b.code batch_code FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id LEFT JOIN batches b ON b.id=s.batch_id WHERE 1=1'+clause+' ORDER BY s.id DESC LIMIT 12',params).fetchall()
     con.close(); return render_template('dashboard.html',total=total,sold=sold,stock=stock,revenue=revenue,agencies=agencies,recent=recent)
 
 @app.route('/sims')
@@ -120,11 +167,11 @@ def sims():
 @app.route('/sims/add',methods=['POST'])
 @admin_required
 def add_sim():
-    phone=request.form.get('phone','').strip();
-    if not phone: flash('Vui lòng nhập số SIM.','error'); return redirect(url_for('sims'))
+    try: phone=norm_phone(request.form.get('phone')); cost=num('cost_price','Giá nhập'); price=num('list_price','Giá niêm yết')
+    except BadInput as e: flash(str(e),'error'); return redirect(url_for('sims'))
     con=db()
-    try: con.execute('INSERT INTO sims(phone,cost_price,list_price,notes) VALUES(?,?,?,?)',(phone,float(request.form.get('cost_price') or 0),float(request.form.get('list_price') or 0),request.form.get('notes',''))); con.commit(); flash('Đã thêm SIM vào kho.','success'); log('Thêm SIM',phone)
-    except sqlite3.IntegrityError: flash('Số SIM đã tồn tại.','error')
+    try: con.execute('INSERT INTO sims(phone,cost_price,list_price,notes) VALUES(?,?,?,?)',(phone,cost,price,request.form.get('notes','').strip())); con.commit(); flash('Đã thêm SIM vào kho.','success'); log('Thêm SIM',phone)
+    except sqlite3.IntegrityError: flash(f'Số SIM {phone} đã tồn tại.','error')
     finally: con.close()
     return redirect(url_for('sims'))
 
@@ -138,18 +185,25 @@ def batches():
 @app.route('/batches/create',methods=['POST'])
 @admin_required
 def create_batch():
-    agency_id=int(request.form['agency_id']); phones=[x.strip() for x in request.form.get('phones','').replace(',','\n').splitlines() if x.strip()]
-    if not phones: flash('Nhập ít nhất một số SIM.','error'); return redirect(url_for('batches'))
-    con=db(); code=request.form.get('code','').strip() or 'DOT-'+datetime.now().strftime('%Y%m%d%H%M%S')
+    con=db()
     try:
-        cur=con.execute('INSERT INTO batches(code,agency_id,period,issued_at,note,created_by) VALUES(?,?,?,?,?,?)',(code,agency_id,request.form.get('period',''),request.form.get('issued_at') or date.today().isoformat(),request.form.get('note',''),current_user()['id'])); bid=cur.lastrowid
+        agency_id=int_field('agency_id','Đại lý'); get_agency(con,agency_id)
+        phones=list(dict.fromkeys(norm_phone(x) for x in request.form.get('phones','').replace(',','\n').splitlines() if x.strip()))  # normalized, duplicates removed
+        if not phones: raise BadInput('Nhập ít nhất một số SIM.')
+        issued_at=date_field('issued_at','Ngày cấp'); code=request.form.get('code','').strip()
+        if not code:  # auto code; add a suffix if two batches are created in the same second
+            base=code='DOT-'+now().strftime('%Y%m%d%H%M%S'); i=1
+            while con.execute('SELECT 1 FROM batches WHERE code=?',(code,)).fetchone(): i+=1; code=f'{base}-{i}'
+        elif con.execute('SELECT 1 FROM batches WHERE code=?',(code,)).fetchone(): raise BadInput(f'Mã đợt {code} đã tồn tại.')
+        cur=con.execute('INSERT INTO batches(code,agency_id,period,issued_at,note,created_by) VALUES(?,?,?,?,?,?)',(code,agency_id,request.form.get('period','').strip(),issued_at,request.form.get('note','').strip(),current_user()['id'])); bid=cur.lastrowid
         for phone in phones:
             sim=con.execute('SELECT id,status FROM sims WHERE phone=?',(phone,)).fetchone()
-            if not sim: con.execute('INSERT INTO sims(phone,status,agency_id,batch_id,assigned_at) VALUES(? ,\'assigned\',?,?,?)',(phone,agency_id,bid,datetime.now().isoformat(timespec='seconds')))
-            elif sim['status']=='in_stock': con.execute("UPDATE sims SET status='assigned',agency_id=?,batch_id=?,assigned_at=? WHERE id=?",(agency_id,bid,datetime.now().isoformat(timespec='seconds'),sim['id']))
-            else: raise ValueError('SIM '+phone+' không ở trạng thái trong kho hoặc đã được cấp.')
+            if not sim: con.execute('INSERT INTO sims(phone,status,agency_id,batch_id,assigned_at) VALUES(? ,\'assigned\',?,?,?)',(phone,agency_id,bid,now_iso()))
+            elif sim['status']=='in_stock': con.execute("UPDATE sims SET status='assigned',agency_id=?,batch_id=?,assigned_at=? WHERE id=?",(agency_id,bid,now_iso(),sim['id']))
+            else: raise BadInput('SIM '+phone+' không ở trạng thái trong kho hoặc đã được cấp.')
         con.commit(); flash(f'Đã tạo đợt {code}, xử lý {len(phones)} số SIM.','success'); log('Cấp SIM theo đợt',f'{code} / agency={agency_id} / {len(phones)} SIM')
-    except Exception as e: con.rollback(); flash('Không thể tạo đợt cấp: '+str(e),'error')
+    except BadInput as e: con.rollback(); flash('Không thể tạo đợt cấp: '+str(e),'error')
+    except sqlite3.Error as e: con.rollback(); flash('Không thể tạo đợt cấp, vui lòng thử lại. ('+str(e)+')','error')
     finally: con.close()
     return redirect(url_for('batches'))
 
@@ -159,11 +213,17 @@ def sell(sim_id):
     u=current_user(); con=db(); clause,params=agency_filter('s'); row=con.execute('SELECT s.*,a.commission_rate FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id WHERE s.id=?'+clause,[sim_id]+params).fetchone()
     if not row: con.close(); abort(404)
     if row['status'] not in ('assigned','selling'): con.close(); flash('SIM không ở trạng thái có thể bán.','error'); return redirect(url_for('sims'))
-    name=request.form.get('customer_name','').strip(); phone=request.form.get('customer_phone','').strip(); price=float(request.form.get('sale_price') or row['list_price'] or 0)
-    if not name: con.close(); flash('Vui lòng nhập tên khách hàng.','error'); return redirect(url_for('sims'))
-    cur=con.execute('INSERT INTO customers(agency_id,name,phone,identity_ref,address,created_at) VALUES(?,?,?,?,?,?)',(row['agency_id'],name,phone,request.form.get('identity_ref',''),request.form.get('address',''),datetime.now().isoformat(timespec='seconds')))
+    name=request.form.get('customer_name','').strip(); phone=request.form.get('customer_phone','').strip()
+    try:
+        if not name: raise BadInput('Vui lòng nhập tên khách hàng.')
+        price=num('sale_price','Giá bán',default=float(row['list_price'] or 0))
+    except BadInput as e: con.close(); flash(str(e),'error'); return redirect(url_for('sims'))
+    cur=con.execute('INSERT INTO customers(agency_id,name,phone,identity_ref,address,created_at) VALUES(?,?,?,?,?,?)',(row['agency_id'],name,phone,request.form.get('identity_ref','').strip(),request.form.get('address','').strip(),now_iso()))
     rate=float(row['commission_rate'] or 0); commission=price*rate/100
-    con.execute("UPDATE sims SET status='sold',sold_at=?,customer_id=?,sale_price=?,commission=? WHERE id=?",(datetime.now().isoformat(timespec='seconds'),cur.lastrowid,price,commission,sim_id)); con.commit(); con.close(); log('Đại lý cập nhật SIM đã bán',f'{row["phone"]} / {price}'); flash('Đã ghi nhận SIM bán thành công.','success'); return redirect(url_for('sims'))
+    # status re-checked in the UPDATE so two simultaneous sales of one SIM cannot both succeed
+    done=con.execute("UPDATE sims SET status='sold',sold_at=?,customer_id=?,sale_price=?,commission=? WHERE id=? AND status IN ('assigned','selling')",(now_iso(),cur.lastrowid,price,commission,sim_id)).rowcount
+    if not done: con.rollback(); con.close(); flash('SIM không ở trạng thái có thể bán.','error'); return redirect(url_for('sims'))
+    con.commit(); con.close(); log('Đại lý cập nhật SIM đã bán',f'{row["phone"]} / {price:,.0f}'); flash('Đã ghi nhận SIM bán thành công.','success'); return redirect(url_for('sims'))
 
 @app.route('/agencies')
 @admin_required
@@ -173,14 +233,28 @@ def agencies():
 @app.route('/agencies/update',methods=['POST'])
 @admin_required
 def agency_update():
-    con=db(); con.execute('UPDATE agencies SET commission_rate=?,deposit=?,monthly_fee=?,contact=?,phone=? WHERE id=?',(float(request.form.get('commission_rate') or 0),float(request.form.get('deposit') or 0),float(request.form.get('monthly_fee') or 0),request.form.get('contact',''),request.form.get('phone',''),int(request.form['id']))); con.commit(); con.close(); flash('Đã cập nhật thông tin đại lý.','success'); return redirect(url_for('agencies'))
+    con=db()
+    try:
+        a=get_agency(con,int_field('id','Đại lý'))
+        vals=(num('commission_rate','Tỷ lệ hoa hồng',hi=100),num('deposit','Tiền đặt cọc'),num('monthly_fee','Phí vận hành'),request.form.get('contact','').strip(),request.form.get('phone','').strip(),a['id'])
+    except BadInput as e: con.close(); flash(str(e),'error'); return redirect(url_for('agencies'))
+    con.execute('UPDATE agencies SET commission_rate=?,deposit=?,monthly_fee=?,contact=?,phone=? WHERE id=?',vals); con.commit(); con.close()
+    log('Cập nhật đại lý',f'{a["name"]} / hoa hồng {vals[0]:g}% / cọc {vals[1]:,.0f} / phí {vals[2]:,.0f}'); flash('Đã cập nhật thông tin đại lý.','success'); return redirect(url_for('agencies'))
+
+TXN_KINDS={'deposit':'Tiền đặt cọc','monthly_fee':'Phí vận hành','other_income':'Thu khác','refund':'Hoàn trả'}
 
 @app.route('/finance',methods=['GET','POST'])
 @admin_required
 def finance():
     con=db()
     if request.method=='POST':
-        con.execute('INSERT INTO transactions(agency_id,kind,amount,description,txn_date,created_by) VALUES(?,?,?,?,?,?)',(int(request.form['agency_id']),request.form['kind'],float(request.form['amount']),request.form.get('description',''),request.form.get('txn_date') or date.today().isoformat(),current_user()['id'])); con.commit(); log('Ghi nhận tài chính',request.form.get('description',''))
+        try:
+            a=get_agency(con,int_field('agency_id','Đại lý')); kind=request.form.get('kind','')
+            if kind not in TXN_KINDS: raise BadInput('Loại giao dịch không hợp lệ.')
+            amount=num('amount','Số tiền',lo=1,required=True); txn_date=date_field('txn_date','Ngày giao dịch'); desc=request.form.get('description','').strip()
+        except BadInput as e: con.close(); flash(str(e),'error'); return redirect(url_for('finance'))
+        con.execute('INSERT INTO transactions(agency_id,kind,amount,description,txn_date,created_by) VALUES(?,?,?,?,?,?)',(a['id'],kind,amount,desc,txn_date,current_user()['id'])); con.commit(); con.close()
+        log('Ghi nhận tài chính',f'{a["name"]} / {TXN_KINDS[kind]} / {amount:,.0f} / {desc}'); flash('Đã lưu giao dịch.','success'); return redirect(url_for('finance'))
     rows=con.execute('SELECT t.*,a.name agency_name FROM transactions t JOIN agencies a ON a.id=t.agency_id ORDER BY t.id DESC').fetchall(); agencies=con.execute('SELECT * FROM agencies').fetchall(); con.close(); return render_template('finance.html',rows=rows,agencies=agencies)
 
 @app.route('/reports')
@@ -199,7 +273,7 @@ def export(kind):
     elif kind=='finance' and u['role']=='admin':
         rows=con.execute('SELECT a.name,t.kind,t.amount,t.description,t.txn_date FROM transactions t JOIN agencies a ON a.id=t.agency_id ORDER BY t.id'); w.writerow(['Đại lý','Loại giao dịch','Số tiền','Nội dung','Ngày']); w.writerows(rows)
     else: con.close(); abort(403)
-    con.close(); return Response(out.getvalue(),mimetype='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename={kind}_{date.today()}.csv'})
+    con.close(); return Response(out.getvalue(),mimetype='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename={kind}_{today()}.csv'})
 
 @app.route('/customers')
 @login_required
@@ -214,11 +288,19 @@ def users():
 @app.route('/users/create',methods=['POST'])
 @admin_required
 def user_create():
-    role=request.form['role']; agency_id=int(request.form['agency_id']) if role=='agency' else None
+    con=db()
     try:
-        con=db(); con.execute('INSERT INTO users(username,password_hash,role,agency_id) VALUES(?,?,?,?)',(request.form['username'].strip(),generate_password_hash(request.form['password']),role,agency_id)); con.commit(); con.close(); flash('Đã tạo tài khoản.','success')
-    except Exception as e: flash('Không tạo được tài khoản: '+str(e),'error')
-    return redirect(url_for('users'))
+        username=request.form.get('username','').strip(); password=request.form.get('password',''); role=request.form.get('role','')
+        if not username or len(username)>50 or re.search(r'\s',username): raise BadInput('Tên đăng nhập không hợp lệ (không để trống, không chứa khoảng trắng).')
+        if len(password)<8: raise BadInput('Mật khẩu phải có ít nhất 8 ký tự.')
+        if role not in ('admin','agency'): raise BadInput('Vai trò không hợp lệ.')
+        agency_id=get_agency(con,int_field('agency_id','Đại lý'))['id'] if role=='agency' else None
+        if con.execute('SELECT 1 FROM users WHERE username=?',(username,)).fetchone(): raise BadInput(f'Tên đăng nhập {username} đã tồn tại.')
+        con.execute('INSERT INTO users(username,password_hash,role,agency_id) VALUES(?,?,?,?)',(username,generate_password_hash(password),role,agency_id)); con.commit()
+    except BadInput as e: flash('Không tạo được tài khoản: '+str(e),'error'); return redirect(url_for('users'))
+    except sqlite3.IntegrityError: flash(f'Không tạo được tài khoản: tên đăng nhập {username} đã tồn tại.','error'); return redirect(url_for('users'))
+    finally: con.close()
+    log('Tạo tài khoản',f'{username} / {role}'); flash('Đã tạo tài khoản.','success'); return redirect(url_for('users'))
 
 @app.route('/audit')
 @admin_required
