@@ -28,14 +28,20 @@ def db():
     return con
 
 def init_db():
-    con=db(); con.executescript(SCHEMA)
-    if not con.execute('SELECT id FROM users LIMIT 1').fetchone():
+    con=db()
+    try:
+        con.executescript(SCHEMA)
+        if con.execute('SELECT id FROM users LIMIT 1').fetchone(): return
+        # Concurrent first requests must not seed twice: take the write lock, then re-check.
+        con.execute('BEGIN IMMEDIATE')
+        if con.execute('SELECT id FROM users LIMIT 1').fetchone(): return
         con.execute("INSERT INTO agencies(name,commission_rate,deposit,monthly_fee) VALUES ('Đại lý 01',0,25000000,5000000)")
         con.execute("INSERT INTO agencies(name,commission_rate,deposit,monthly_fee) VALUES ('Đại lý 02',0,25000000,5000000)")
         con.execute("INSERT INTO users(username,password_hash,role) VALUES (?,?, 'admin')",('admin',generate_password_hash('admin123@')))
         con.execute("INSERT INTO users(username,password_hash,role,agency_id) VALUES (?,?, 'agency',1)",('daily01',generate_password_hash('Daily01@123')))
         con.execute("INSERT INTO users(username,password_hash,role,agency_id) VALUES (?,?, 'agency',2)",('daily02',generate_password_hash('Daily02@123')))
-    con.commit(); con.close()
+        con.commit()
+    finally: con.close()  # always release the lock, even on error (uncommitted work is rolled back)
 
 @app.before_request
 def setup(): init_db()
