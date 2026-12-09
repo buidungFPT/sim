@@ -1,5 +1,5 @@
 """Functional tests for every screen and action. Run from sim_manager/: python -m unittest -v"""
-import os, re, sys, stat, shutil, subprocess, tempfile, threading, time, unittest
+import io, os, re, sys, stat, shutil, subprocess, tempfile, threading, time, unittest
 from datetime import datetime, timedelta, timezone
 
 os.environ['TZ'] = 'UTC'; time.tzset()  # behave like a cloud server (Vercel runs in UTC)
@@ -408,6 +408,228 @@ class Robustness(Base):
         finally:
             os.chmod(app_dir, stat.S_IRWXU)
         self.assertEqual(out.stdout.strip(), '200 302', out.stderr[-500:])
+
+
+
+def upload(content, name):
+    """A file for the batch import form (multipart)."""
+    return (io.BytesIO(content if isinstance(content, bytes) else content.encode('utf-8')), name)
+
+
+def xlsx(rows):
+    import openpyxl
+    wb = openpyxl.Workbook(); ws = wb.active
+    for r in rows: ws.append(r)
+    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+
+
+class AgencyCrud(Base):
+    def new_agency(self, c, **kw):
+        return self.post(c, '/agencies/create', **{'name': 'Đại lý 03', 'contact': 'Chị C', 'phone': '0933',
+                                                   'commission_rate': '5', 'deposit': '10000000', 'monthly_fee': '1000000', **kw})
+
+    def test_create_agency(self):
+        c = self.client(ADMIN)
+        r, body = self.new_agency(c)
+        self.assertFlashOk(body)
+        a = self.q("SELECT * FROM agencies WHERE name='Đại lý 03'")[0]
+        self.assertEqual((a['contact'], a['phone'], a['commission_rate'], a['deposit'], a['monthly_fee'], a['active']),
+                         ('Chị C', '0933', 5, 10000000, 1000000, 1))
+        self.assertIn('Đại lý 03', c.get('/batches').get_data(as_text=True))  # can receive SIM batches
+        self.assertIn('Đại lý 03', c.get('/users').get_data(as_text=True))    # can get an account
+
+    def test_create_agency_invalid_input(self):
+        c = self.client(ADMIN)
+        for kw in [dict(name=''), dict(name='  '), dict(name='đại lý 01'), dict(commission_rate='150'), dict(deposit='-1')]:
+            r, body = self.new_agency(c, **kw)
+            self.assertFlashError(body)
+        self.assertEqual(len(self.q('SELECT * FROM agencies')), 2)
+
+    def test_rename_agency(self):
+        c = self.client(ADMIN)
+        r, body = self.post(c, '/agencies/update', id='1', name='ĐL Hà Nội', commission_rate='0', deposit='0', monthly_fee='0')
+        self.assertFlashOk(body)
+        self.assertEqual(self.q('SELECT name FROM agencies WHERE id=1')[0][0], 'ĐL Hà Nội')
+        for name in ['', 'Đại lý 02']:  # blank or taken by another agency
+            r, body = self.post(c, '/agencies/update', id='1', name=name, commission_rate='0', deposit='0', monthly_fee='0')
+            self.assertFlashError(body)
+        self.assertEqual(self.q('SELECT name FROM agencies WHERE id=1')[0][0], 'ĐL Hà Nội')
+
+    def test_delete_agency_without_data(self):
+        c = self.client(ADMIN)
+        self.new_agency(c)
+        aid = self.q("SELECT id FROM agencies WHERE name='Đại lý 03'")[0][0]
+        r, body = self.post(c, f'/agencies/{aid}/delete')
+        self.assertFlashOk(body)
+        self.assertEqual(self.q('SELECT * FROM agencies WHERE id=?', aid), [])
+        self.assertIn('Xóa đại lý', c.get('/audit').get_data(as_text=True))
+
+    def test_delete_agency_with_data_is_refused(self):
+        c = self.client(ADMIN)
+        self.batch(c, '0909000001', agency_id='2')
+        for aid in (1, 2):  # agency 1 has a user account, agency 2 has SIMs
+            r, body = self.post(c, f'/agencies/{aid}/delete')
+            self.assertFlashError(body)
+            self.assertIn('ngừng hoạt động', body)
+        self.assertEqual(len(self.q('SELECT * FROM agencies')), 2)
+        self.assertEqual(self.client(ADMIN).post('/agencies/99/delete').status_code, 404)
+
+    def test_deactivate_agency(self):
+        c = self.client(ADMIN)
+        ag2 = self.client(AG2)  # logged in before the agency is stopped
+        r, body = self.post(c, '/agencies/2/toggle')
+        self.assertFlashOk(body)
+        self.assertEqual(self.q('SELECT active FROM agencies WHERE id=2')[0][0], 0)
+        self.assertEqual(ag2.get('/sims').status_code, 302)  # existing session ends
+        r, body = self.post(self.client(), '/login', username=AG2[0], password=AG2[1])
+        self.assertFlashError(body)
+        self.assertNotIn('<option value="2">', c.get('/batches').get_data(as_text=True))
+        r, body = self.batch(c, '0909000001', agency_id='2')
+        self.assertFlashError(body)
+        r, body = self.post(c, '/users/create', username='x2', password='12345678', role='agency', agency_id='2')
+        self.assertFlashError(body)
+        self.assertIn('Ngừng hoạt động', c.get('/agencies').get_data(as_text=True))
+        r, body = self.post(c, '/agencies/2/toggle')  # reactivate
+        self.assertFlashOk(body)
+        self.client(AG2)  # can log in again
+
+    def test_agency_cannot_manage_agencies(self):
+        c = self.client(AG1)
+        for p in ['/agencies/create', '/agencies/1/delete', '/agencies/1/toggle']:
+            self.assertEqual(c.post(p, data={'name': 'X'}).status_code, 403, p)
+        self.assertEqual(c.get('/agencies/1').status_code, 403)
+        self.assertEqual(len(self.q('SELECT * FROM agencies')), 2)
+
+
+class SimFileImport(Base):
+    def imp(self, c, content, name, agency_id='1', **kw):
+        return self.post(c, '/batches/create', agency_id=agency_id, phones=kw.pop('phones', ''),
+                         file=upload(content, name), **kw)
+
+    def sims(self):
+        return {s['phone']: s for s in self.q('SELECT * FROM sims')}
+
+    def test_import_csv_with_header(self):
+        c = self.client(ADMIN)
+        csv_text = 'Số SIM,Giá cam kết,Giá niêm yết,Ghi chú\n0909.000.001,1.500.000,2000000,Số đẹp\n0909 000 002,800000,,\n'
+        r, body = self.imp(c, csv_text, 'tuan1.csv', code='T1-DL1', period='Tuần 1')
+        self.assertFlashOk(body)
+        s = self.sims()
+        self.assertEqual(set(s), {'0909000001', '0909000002'})
+        self.assertEqual((s['0909000001']['commit_price'], s['0909000001']['list_price'], s['0909000001']['notes'],
+                          s['0909000001']['agency_id'], s['0909000001']['status']), (1500000, 2000000, 'Số đẹp', 1, 'assigned'))
+        self.assertEqual(s['0909000002']['commit_price'], 800000)
+
+    def test_import_csv_semicolon_without_header(self):
+        r, body = self.imp(self.client(ADMIN), '0909000001;500000\n0909000002;600000\n', 'list.csv')
+        self.assertFlashOk(body)
+        self.assertEqual({p: v['commit_price'] for p, v in self.sims().items()}, {'0909000001': 500000, '0909000002': 600000})
+
+    def test_import_xlsx_keeps_leading_zero(self):
+        content = xlsx([['Số thuê bao', 'Giá cam kết'], [909000001, 1500000], ['0909000002', '700,000']])
+        r, body = self.imp(self.client(ADMIN), content, 'tuan1.xlsx')
+        self.assertFlashOk(body)
+        self.assertEqual({p: v['commit_price'] for p, v in self.sims().items()}, {'0909000001': 1500000, '0909000002': 700000})
+
+    def test_import_updates_stock_sim_and_merges_textarea(self):
+        c = self.client(ADMIN)
+        self.add_sim(c, '0909000001', cost_price='100000', list_price='900000')
+        r, body = self.imp(c, 'Số SIM,Giá cam kết\n0909000001,400000\n', 'a.csv', phones='0909000003')
+        self.assertFlashOk(body)
+        s = self.sims()
+        self.assertEqual((s['0909000001']['status'], s['0909000001']['commit_price'], s['0909000001']['list_price'],
+                          s['0909000001']['cost_price']), ('assigned', 400000, 900000, 100000))
+        self.assertEqual(s['0909000003']['status'], 'assigned')
+        self.assertEqual(self.q('SELECT COUNT(*) FROM sims WHERE batch_id IS NOT NULL')[0][0], 2)
+
+    def test_bad_files_are_rejected_without_changes(self):
+        c = self.client(ADMIN)
+        cases = [(b'%PDF-1.4', 'a.pdf', 'xlsx'), (b'', 'a.csv', 'không có số SIM'),
+                 ('Số SIM,Giá cam kết\n0909000001,1000\nabc,2000\n', 'a.csv', 'Dòng 3'),
+                 ('Số SIM,Giá cam kết\n0909000001,-5\n', 'a.csv', 'Dòng 2'),
+                 (b'not a real xlsx', 'a.xlsx', 'không đọc được')]
+        for content, name, msg in cases:
+            r, body = self.imp(c, content, name)
+            self.assertFlashError(body)
+            self.assertIn(msg, body, name)
+        self.assertEqual(self.q('SELECT COUNT(*) FROM sims')[0][0], 0)
+        self.assertEqual(self.q('SELECT COUNT(*) FROM batches')[0][0], 0)
+
+    def test_template_download(self):
+        r = self.client(ADMIN).get('/batches/template.csv')
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('Giá cam kết', r.get_data(as_text=True))
+        self.assertEqual(self.client(AG1).get('/batches/template.csv').status_code, 403)
+
+    def test_imported_list_visible_only_to_its_agency(self):
+        a = self.client(ADMIN)
+        self.imp(a, 'Số SIM,Giá cam kết\n0909000001,1000\n', 'dl1.csv', agency_id='1', code='T1-DL1')
+        self.imp(a, 'Số SIM,Giá cam kết\n0902000002,1000\n', 'dl2.csv', agency_id='2', code='T1-DL2')
+        ag1, ag2 = self.client(AG1), self.client(AG2)
+        pages = [('/sims', '0909000001', '0902000002'), ('/dashboard', '0909000001', '0902000002'),
+                 ('/export/sims.csv', '0909000001', '0902000002'), ('/batches', 'T1-DL1', 'T1-DL2')]
+        for page, own1, own2 in pages:
+            b1, b2, ba = (x.get(page).get_data(as_text=True) for x in (ag1, ag2, a))
+            self.assertIn(own1, b1, page); self.assertNotIn(own2, b1, page)
+            self.assertIn(own2, b2, page); self.assertNotIn(own1, b2, page)
+            self.assertIn(own1, ba, page); self.assertIn(own2, ba, page)
+        b1 = self.q("SELECT id FROM batches WHERE code='T1-DL1'")[0][0]
+        self.assertIn(f'href="/sims?batch={b1}"', ag1.get('/batches').get_data(as_text=True))
+        self.assertIn('0909000001', ag1.get(f'/sims?batch={b1}').get_data(as_text=True))
+        self.assertNotIn('0909000001', ag2.get(f'/sims?batch={b1}').get_data(as_text=True))  # other agency's file
+        self.assertNotIn('0902000002', a.get(f'/sims?batch={b1}').get_data(as_text=True))
+
+
+class AgencyTracking(Base):
+    def setUp(self):
+        super().setUp()
+        a = self.client(ADMIN)
+        self.post(a, '/agencies/update', id='1', commission_rate='10', deposit='25000000', monthly_fee='5000000')
+        self.post(a, '/batches/create', agency_id='1', code='T1-DL1', period='Tuần 1', phones='',
+                  file=upload('Số SIM,Giá cam kết\n0909000001,1500000\n0909000002,800000\n0909000003,700000\n', 't1.csv'))
+        self.post(a, '/batches/create', agency_id='2', code='T1-DL2', phones='0902000002')
+        self.post(a, '/finance', agency_id='1', kind='deposit', amount='25000000', description='Coc DL1')
+        sid = self.q("SELECT id FROM sims WHERE phone='0909000001'")[0][0]
+        self.post(self.client(AG1), f'/sell/{sid}', customer_name='Khach Mot', sale_price='3000000')
+
+    def test_agency_detail_page(self):
+        body = self.client(ADMIN).get('/agencies/1').get_data(as_text=True)
+        stats = dict(re.findall(r'<small>([^<]*)</small><b>([^<]*)</b>', body))
+        self.assertEqual(stats['SIM được cấp'], '3')
+        self.assertEqual(stats['Đã bán'], '1')
+        self.assertEqual(stats['Còn lại'], '2')
+        self.assertIn('3,000,000', stats['Doanh thu'])
+        self.assertIn('300,000', stats['Hoa hồng'])
+        self.assertIn('1,500,000', stats['Giá cam kết SIM đã bán'])
+        self.assertIn('1,500,000', stats['Giá cam kết SIM còn lại'])
+        for text in ['T1-DL1', 'Tuần 1', 'Khach Mot', 'Coc DL1', 'daily01']:
+            self.assertIn(text, body)
+        self.assertNotIn('T1-DL2', body)
+        self.assertEqual(self.client(ADMIN).get('/agencies/99').status_code, 404)
+
+    def test_agency_list_links_to_tracking(self):
+        body = self.client(ADMIN).get('/agencies').get_data(as_text=True)
+        self.assertIn('href="/agencies/1"', body)
+        self.assertIn('href="/agencies/1"', self.client(ADMIN).get('/dashboard').get_data(as_text=True))
+
+    def test_agency_sees_sold_remaining_and_commitment(self):
+        c = self.client(AG1)
+        stats = dict(re.findall(r'<small>([^<]*)</small><b>([^<]*)</b>', c.get('/dashboard').get_data(as_text=True)))
+        self.assertIn('1,500,000', stats['Giá cam kết SIM đã bán'])
+        self.assertIn('1,500,000', stats['Giá cam kết SIM còn lại'])
+        body = c.get('/batches').get_data(as_text=True)
+        row = re.search(r'<tr><td><a [^>]*>T1-DL1</a></td>.*?</tr>', body).group(0)
+        cells = re.findall(r'<td>([^<]*)</td>', row)  # plain cells after the linked batch code
+        self.assertEqual(cells[3:6], ['3', '1', '2'])  # total, sold, remaining
+        self.assertIn('1,500,000', c.get('/sims').get_data(as_text=True))  # commit price per SIM
+        self.assertIn('Giá cam kết', c.get('/export/sims.csv').get_data(as_text=True))
+
+    def test_existing_database_gets_new_column(self):
+        con = m.sqlite3.connect(m.DB); con.execute('DROP TABLE sims')  # recreate as before giá cam kết existed
+        con.execute("CREATE TABLE sims(id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL, cost_price REAL DEFAULT 0, list_price REAL DEFAULT 0, status TEXT NOT NULL DEFAULT 'in_stock', agency_id INTEGER, batch_id INTEGER, assigned_at TEXT, sold_at TEXT, customer_id INTEGER, sale_price REAL, commission REAL DEFAULT 0, notes TEXT DEFAULT '')")
+        con.execute("INSERT INTO sims(phone) VALUES('0900000009')"); con.commit(); con.close()
+        self.assertEqual(self.client(ADMIN).get('/sims').status_code, 200)
+        self.assertEqual(self.q('SELECT commit_price FROM sims')[0][0], 0)
 
 
 if __name__ == '__main__':

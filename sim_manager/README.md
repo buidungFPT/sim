@@ -16,7 +16,7 @@
 5. Mở `http://127.0.0.1:5000`.
 
 ## Chạy kiểm thử
-Tại thư mục `sim_manager`: `python -m unittest discover -s tests -v` (không cần cài thêm thư viện).
+Tại thư mục `sim_manager`, sau khi `pip install -r requirements.txt`: `python -m unittest discover -s tests -v`.
 
 ## Tài khoản demo
 - Công ty: `admin` / `admin123@`
@@ -27,10 +27,14 @@ Tại thư mục `sim_manager`: `python -m unittest discover -s tests -v` (khôn
 
 ## Luồng sử dụng
 1. Đăng nhập admin, vào Kho SIM và thêm SIM vào kho (hoặc nhập số SIM mới trực tiếp ở màn hình cấp đợt).
-2. Vào Đợt cấp SIM, chọn đại lý, kỳ, ngày cấp và dán danh sách SIM (mỗi số một dòng). SIM mới được tạo và gán; SIM đã tồn tại chỉ được cấp nếu đang ở trạng thái `in_stock`.
-3. Đại lý đăng nhập, chỉ thấy SIM được cấp cho mình; mở SIM và chọn “Ghi nhận bán”, nhập khách hàng và giá bán.
-4. Công ty cấu hình tỷ lệ hoa hồng tại Quản lý đại lý. Hoa hồng mỗi SIM được tính bằng giá bán × tỷ lệ %.
-5. Công ty ghi nhận đặt cọc/phí vận hành trong mục Tài chính. Có thể xuất CSV tương thích Excel.
+2. Vào Đợt cấp SIM, chọn đại lý, kỳ, ngày cấp rồi **chọn file danh sách SIM** (Excel `.xlsx` hoặc `.csv`) và/hoặc dán số SIM (mỗi số một dòng). SIM mới được tạo và gán; SIM đã tồn tại chỉ được cấp nếu đang ở trạng thái `in_stock`.
+   - File: dòng tiêu đề tùy chọn với các cột `Số SIM`, `Giá cam kết`, `Giá niêm yết`, `Ghi chú` (chỉ cột Số SIM bắt buộc; tải file mẫu ngay trên màn hình). Không có tiêu đề thì cột 1 là số SIM, cột 2 là giá cam kết.
+   - Số 9 chữ số không có 0 đầu (Excel tự bỏ số 0) được thêm lại số 0. File có dòng sai thì cả đợt không được tạo và báo rõ số dòng lỗi.
+   - Bấm mã đợt để xem danh sách SIM của đợt đó. Mỗi đại lý chỉ thấy đợt/SIM của mình, công ty thấy tất cả.
+3. Đại lý đăng nhập, chỉ thấy SIM được cấp cho mình; mở SIM và chọn “Ghi nhận bán”, nhập khách hàng và giá bán. Tổng quan và Đợt cấp SIM của đại lý hiển thị số đã bán, số còn lại và giá cam kết (đã bán / còn lại).
+4. Quản lý đại lý: thêm, sửa (cả tên), ngừng hoạt động/kích hoạt lại, xóa đại lý. Chỉ xóa được đại lý chưa có dữ liệu; đại lý đã có SIM/tài khoản/giao dịch thì dùng “Ngừng” (tài khoản của đại lý đó không đăng nhập được, không nhận đợt cấp mới, lịch sử được giữ). Bấm tên đại lý để **theo dõi**: SIM được cấp/đã bán/còn lại, doanh thu, hoa hồng, giá cam kết, từng đợt cấp, SIM đã bán, tài chính, tài khoản và hoạt động gần đây.
+5. Công ty cấu hình tỷ lệ hoa hồng tại trang theo dõi đại lý. Hoa hồng mỗi SIM được tính bằng giá bán × tỷ lệ %.
+6. Công ty ghi nhận đặt cọc/phí vận hành trong mục Tài chính. Có thể xuất CSV tương thích Excel.
 
 ## Ghi chú phạm vi và bảo mật
 - Truy vấn SIM/khách hàng/đợt/báo cáo được giới hạn theo `agency_id` ở phía máy chủ; không dựa vào việc ẩn giao diện.
