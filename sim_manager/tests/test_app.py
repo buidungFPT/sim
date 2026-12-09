@@ -630,6 +630,99 @@ class AgencyTracking(Base):
         con.execute("INSERT INTO sims(phone) VALUES('0900000009')"); con.commit(); con.close()
         self.assertEqual(self.client(ADMIN).get('/sims').status_code, 200)
         self.assertEqual(self.q('SELECT commit_price FROM sims')[0][0], 0)
+        self.assertIsNone(self.q('SELECT activated_at FROM sims')[0][0])
+
+
+class SimActivation(Base):
+    def setUp(self):
+        super().setUp()
+        a = self.client(ADMIN)
+        self.post(a, '/agencies/update', id='1', commission_rate='10', deposit='0', monthly_fee='0')
+        self.post(a, '/batches/create', agency_id='1', code='T1-DL1', phones='',
+                  file=upload('Số SIM,Giá cam kết\n0909000001,1500000\n0909000002,800000\n', 't1.csv'))
+        self.batch(a, '0902000002', agency_id='2')
+        self.sid = {s['phone']: s['id'] for s in self.q('SELECT id,phone FROM sims')}
+        for phone in ['0909000001']:
+            self.post(self.client(AG1), f'/sell/{self.sid[phone]}', customer_name='Khach Mot', sale_price='3000000')
+        self.post(self.client(AG2), f"/sell/{self.sid['0902000002']}", customer_name='Khach Hai', sale_price='1')
+
+    def status(self, phone):
+        return self.q('SELECT status FROM sims WHERE phone=?', phone)[0][0]
+
+    def test_agency_activates_own_sold_sim(self):
+        r, body = self.post(self.client(AG1), f"/sims/{self.sid['0909000001']}/activate")
+        self.assertFlashOk(body)
+        s = self.q("SELECT * FROM sims WHERE phone='0909000001'")[0]
+        self.assertEqual(s['status'], 'activated')
+        expected = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
+        self.assertLess(abs((datetime.fromisoformat(s['activated_at']) - expected).total_seconds()), 120)
+        self.assertEqual(s['sale_price'], 3000000)  # sale data is kept
+        self.assertIn('Kích hoạt SIM', [l['action'] for l in self.q('SELECT action FROM audit_logs')])
+
+    def test_only_sold_own_sim_can_be_activated(self):
+        c = self.client(AG1)
+        r, body = self.post(c, f"/sims/{self.sid['0909000002']}/activate")  # assigned, not sold yet
+        self.assertFlashError(body)
+        self.assertEqual(self.status('0909000002'), 'assigned')
+        self.assertEqual(c.post(f"/sims/{self.sid['0902000002']}/activate").status_code, 404)  # other agency
+        self.assertEqual(self.status('0902000002'), 'sold')
+        self.assertEqual(c.post('/sims/99999/activate').status_code, 404)
+        self.post(c, f"/sims/{self.sid['0909000001']}/activate")
+        r, body = self.post(c, f"/sims/{self.sid['0909000001']}/activate")  # twice
+        self.assertFlashError(body)
+
+    def test_activated_sim_still_counts_as_sold(self):
+        self.post(self.client(AG1), f"/sims/{self.sid['0909000001']}/activate")
+        a = self.client(ADMIN)
+        stats = dict(re.findall(r'<small>([^<]*)</small><b>([^<]*)</b>', self.client(AG1).get('/dashboard').get_data(as_text=True)))
+        self.assertEqual((stats['SIM đã bán'], stats['SIM còn quản lý']), ('1', '1'))
+        self.assertIn('3,000,000', stats['Doanh thu bán SIM'])
+        self.assertIn('1,500,000', stats['Giá cam kết SIM đã bán'])
+        stats = dict(re.findall(r'<small>([^<]*)</small><b>([^<]*)</b>', a.get('/agencies/1').get_data(as_text=True)))
+        self.assertEqual((stats['Đã bán'], stats['Còn lại']), ('1', '1'))
+        self.assertIn('3,000,000', stats['Doanh thu'])
+        self.assertIn('Khach Mot', a.get('/agencies/1').get_data(as_text=True))  # still in the sold list
+        body = self.client(AG1).get('/batches').get_data(as_text=True)
+        row = re.search(r'<tr><td><a [^>]*>T1-DL1</a></td>.*?</tr>', body).group(0)
+        self.assertEqual(re.findall(r'<td>([^<]*)</td>', row)[3:6], ['2', '1', '1'])
+        self.assertIn('3,000,000', self.client(AG1).get('/reports').get_data(as_text=True))
+        body = a.get('/agencies').get_data(as_text=True)
+        self.assertIn('<td>2</td><td>1</td><td>1</td>', body)  # Đại lý 01: assigned, sold, remaining
+
+    def test_admin_can_undo_activation_agency_cannot(self):
+        self.post(self.client(AG1), f"/sims/{self.sid['0909000001']}/activate")
+        self.assertEqual(self.client(AG1).post(f"/sims/{self.sid['0909000001']}/undo-activate").status_code, 403)
+        self.assertEqual(self.status('0909000001'), 'activated')
+        r, body = self.post(self.client(ADMIN), f"/sims/{self.sid['0909000001']}/undo-activate")
+        self.assertFlashOk(body)
+        s = self.q("SELECT * FROM sims WHERE phone='0909000001'")[0]
+        self.assertEqual((s['status'], s['activated_at']), ('sold', None))
+        r, body = self.post(self.client(ADMIN), f"/sims/{self.sid['0909000002']}/undo-activate")  # not activated
+        self.assertFlashError(body)
+
+    def test_statuses_shown_in_vietnamese(self):
+        c = self.client(AG1)
+        self.post(c, f"/sims/{self.sid['0909000001']}/activate")
+        body = c.get('/sims').get_data(as_text=True)
+        self.assertIn('Đã kích hoạt', body)
+        self.assertIn('Đã cấp', body)
+        self.assertNotIn('<span class="pill">activated</span>', body)
+        self.assertNotIn('<span class="pill">assigned</span>', body)
+        body = c.get('/sims?status=activated').get_data(as_text=True)
+        self.assertIn('0909000001', body); self.assertNotIn('0909000002', body)
+        self.assertIn('Đã kích hoạt', c.get('/dashboard').get_data(as_text=True))
+        csv_ag = c.get('/export/sims.csv').get_data(as_text=True)
+        self.assertIn('Ngày kích hoạt', csv_ag)
+        self.assertIn('Đã kích hoạt', csv_ag)
+        self.assertNotIn(',activated,', csv_ag)
+
+    def test_sims_page_offers_activate_button_for_sold_sims(self):
+        body = self.client(AG1).get('/sims').get_data(as_text=True)
+        self.assertIn(f"/sims/{self.sid['0909000001']}/activate", body)
+        self.assertNotIn(f"/sims/{self.sid['0909000002']}/activate", body)
+        self.post(self.client(AG1), f"/sims/{self.sid['0909000001']}/activate")
+        self.assertNotIn('undo-activate', self.client(AG1).get('/sims').get_data(as_text=True))
+        self.assertIn(f"/sims/{self.sid['0909000001']}/undo-activate", self.client(ADMIN).get('/sims').get_data(as_text=True))
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ app.config['MAX_CONTENT_LENGTH'] = 4 * 1024 * 1024  # SIM list uploads (Vercel r
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','agency')), agency_id INTEGER, active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS agencies(id INTEGER PRIMARY KEY, name TEXT NOT NULL, contact TEXT DEFAULT '', phone TEXT DEFAULT '', commission_rate REAL DEFAULT 0, deposit REAL DEFAULT 0, monthly_fee REAL DEFAULT 0, active INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS sims(id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL, cost_price REAL DEFAULT 0, list_price REAL DEFAULT 0, status TEXT NOT NULL DEFAULT 'in_stock', agency_id INTEGER, batch_id INTEGER, assigned_at TEXT, sold_at TEXT, customer_id INTEGER, sale_price REAL, commission REAL DEFAULT 0, notes TEXT DEFAULT '', commit_price REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS sims(id INTEGER PRIMARY KEY, phone TEXT UNIQUE NOT NULL, cost_price REAL DEFAULT 0, list_price REAL DEFAULT 0, status TEXT NOT NULL DEFAULT 'in_stock', agency_id INTEGER, batch_id INTEGER, assigned_at TEXT, sold_at TEXT, customer_id INTEGER, sale_price REAL, commission REAL DEFAULT 0, notes TEXT DEFAULT '', commit_price REAL DEFAULT 0, activated_at TEXT);
 CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, agency_id INTEGER NOT NULL, period TEXT DEFAULT '', issued_at TEXT NOT NULL, note TEXT DEFAULT '', created_by INTEGER);
 CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, agency_id INTEGER NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '', identity_ref TEXT DEFAULT '', address TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS transactions(id INTEGER PRIMARY KEY, agency_id INTEGER NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL, description TEXT DEFAULT '', txn_date TEXT NOT NULL, created_by INTEGER);
@@ -39,9 +39,11 @@ def init_db():
     con=db()
     try:
         con.executescript(SCHEMA)
-        # Databases created before "giá cam kết" existed lack the column.
-        if 'commit_price' not in {r[1] for r in con.execute('PRAGMA table_info(sims)')}:
-            try: con.execute('ALTER TABLE sims ADD COLUMN commit_price REAL DEFAULT 0'); con.commit()
+        # Databases created before "giá cam kết" / "đã kích hoạt" existed lack the columns.
+        cols={r[1] for r in con.execute('PRAGMA table_info(sims)')}
+        for col,ddl in [('commit_price','REAL DEFAULT 0'),('activated_at','TEXT')]:
+            if col in cols: continue
+            try: con.execute(f'ALTER TABLE sims ADD COLUMN {col} {ddl}'); con.commit()
             except sqlite3.OperationalError as e:
                 if 'duplicate column' not in str(e): raise  # another request added it first
         if con.execute('SELECT id FROM users LIMIT 1').fetchone(): return
@@ -202,8 +204,13 @@ def agency_filter(alias='s'):
     u=current_user()
     return (f' AND {alias}.agency_id=?', [u['agency_id']]) if u['role']=='agency' else ('',[])
 
+# SIM status codes stored in the DB -> Vietnamese labels shown to users.
+# 'sold' and 'activated' both count as sold in every statistic.
+STATUS_LABELS={'in_stock':'Trong kho','assigned':'Đã cấp','selling':'Đang bán','sold':'Đã bán','activated':'Đã kích hoạt','recalled':'Thu hồi','locked':'Khóa'}
+app.jinja_env.filters['status_vi']=lambda st: STATUS_LABELS.get(st,st)
+
 @app.context_processor
-def inject(): return {'me':current_user()}
+def inject(): return {'me':current_user(),'statuses':STATUS_LABELS}
 
 @app.route('/')
 def home(): return redirect(url_for('dashboard') if current_user() else url_for('login'))
@@ -227,10 +234,10 @@ def logout():
 def dashboard():
     u=current_user(); con=db(); clause,params=agency_filter('s')
     total=con.execute('SELECT COUNT(*) n FROM sims s WHERE 1=1'+clause,params).fetchone()['n']
-    sold=con.execute("SELECT COUNT(*) n FROM sims s WHERE status='sold'"+clause,params).fetchone()['n']
+    sold=con.execute("SELECT COUNT(*) n FROM sims s WHERE status IN ('sold','activated')"+clause,params).fetchone()['n']
     stock=con.execute("SELECT COUNT(*) n FROM sims s WHERE status IN ('in_stock','assigned','selling')"+clause,params).fetchone()['n']
-    revenue=con.execute("SELECT COALESCE(SUM(sale_price),0) n FROM sims s WHERE status='sold'"+clause,params).fetchone()['n']
-    commit=con.execute("SELECT COALESCE(SUM(CASE WHEN status='sold' THEN commit_price END),0) sold, COALESCE(SUM(CASE WHEN status IN ('assigned','selling') THEN commit_price END),0) left_ FROM sims s WHERE 1=1"+clause,params).fetchone()
+    revenue=con.execute("SELECT COALESCE(SUM(sale_price),0) n FROM sims s WHERE status IN ('sold','activated')"+clause,params).fetchone()['n']
+    commit=con.execute("SELECT COALESCE(SUM(CASE WHEN status IN ('sold','activated') THEN commit_price END),0) sold, COALESCE(SUM(CASE WHEN status IN ('assigned','selling') THEN commit_price END),0) left_ FROM sims s WHERE 1=1"+clause,params).fetchone()
     if u['role']=='admin':
         agencies=con.execute('SELECT a.*,'+AGENCY_PROGRESS+' FROM agencies a ORDER BY a.active DESC,a.id').fetchall()
     else: agencies=[]
@@ -261,7 +268,7 @@ def add_sim():
     return redirect(url_for('sims'))
 
 BATCH_PROGRESS = ("(SELECT COUNT(*) FROM sims s WHERE s.batch_id=b.id) sim_count,"
-                  "(SELECT COUNT(*) FROM sims s WHERE s.batch_id=b.id AND s.status='sold') sold_count,"
+                  "(SELECT COUNT(*) FROM sims s WHERE s.batch_id=b.id AND s.status IN ('sold','activated')) sold_count,"
                   "(SELECT COUNT(*) FROM sims s WHERE s.batch_id=b.id AND s.status IN ('assigned','selling')) left_count,"
                   "(SELECT COALESCE(SUM(s.commit_price),0) FROM sims s WHERE s.batch_id=b.id) commit_total")
 
@@ -332,13 +339,36 @@ def sell(sim_id):
     if not done: con.rollback(); con.close(); flash('SIM không ở trạng thái có thể bán.','error'); return redirect(url_for('sims'))
     con.commit(); con.close(); log('Đại lý cập nhật SIM đã bán',f'{row["phone"]} / {price:,.0f}'); flash('Đã ghi nhận SIM bán thành công.','success'); return redirect(url_for('sims'))
 
+@app.route('/sims/<int:sim_id>/activate',methods=['POST'])
+@login_required
+def activate_sim(sim_id):
+    con=db(); clause,params=agency_filter('s'); row=con.execute('SELECT s.* FROM sims s WHERE s.id=?'+clause,[sim_id]+params).fetchone()
+    if not row: con.close(); abort(404)
+    # status re-checked in the UPDATE so a double click cannot activate twice
+    done=con.execute("UPDATE sims SET status='activated',activated_at=? WHERE id=? AND status='sold'",(now_iso(),sim_id)).rowcount
+    con.commit(); con.close()
+    if not done: flash('Chỉ đánh dấu kích hoạt được SIM đã bán.','error')
+    else: log('Kích hoạt SIM',row['phone']); flash(f'Đã ghi nhận SIM {row["phone"]} đã kích hoạt.','success')
+    return redirect(request.referrer or url_for('sims'))
+
+@app.route('/sims/<int:sim_id>/undo-activate',methods=['POST'])
+@admin_required
+def undo_activate_sim(sim_id):
+    con=db(); row=con.execute('SELECT * FROM sims WHERE id=?',(sim_id,)).fetchone()
+    if not row: con.close(); abort(404)
+    done=con.execute("UPDATE sims SET status='sold',activated_at=NULL WHERE id=? AND status='activated'",(sim_id,)).rowcount
+    con.commit(); con.close()
+    if not done: flash('SIM này chưa được đánh dấu kích hoạt.','error')
+    else: log('Hủy kích hoạt SIM',row['phone']); flash(f'Đã chuyển SIM {row["phone"]} về trạng thái đã bán.','success')
+    return redirect(request.referrer or url_for('sims'))
+
 @app.route('/agencies')
 @admin_required
 def agencies():
     con=db(); rows=con.execute('SELECT a.*,'+AGENCY_PROGRESS+' FROM agencies a ORDER BY a.active DESC,a.id').fetchall(); con.close(); return render_template('agencies.html',rows=rows)
 
 AGENCY_PROGRESS = ("(SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id) sim_count,"
-                   "(SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id AND s.status='sold') sold_count,"
+                   "(SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id AND s.status IN ('sold','activated')) sold_count,"
                    "(SELECT COUNT(*) FROM sims s WHERE s.agency_id=a.id AND s.status IN ('assigned','selling')) left_count")
 
 def agency_money():
@@ -359,13 +389,13 @@ def agency_create():
 def agency_detail(aid):
     con=db(); a=con.execute('SELECT * FROM agencies WHERE id=?',(aid,)).fetchone()
     if not a: con.close(); abort(404)
-    st=con.execute("""SELECT COUNT(*) total, SUM(status='sold') sold, SUM(status IN ('assigned','selling')) left_,
-        COALESCE(SUM(CASE WHEN status='sold' THEN sale_price END),0) revenue, COALESCE(SUM(commission),0) commission,
-        COALESCE(SUM(CASE WHEN status='sold' THEN commit_price END),0) commit_sold,
+    st=con.execute("""SELECT COUNT(*) total, SUM(status IN ('sold','activated')) sold, SUM(status IN ('assigned','selling')) left_,
+        COALESCE(SUM(CASE WHEN status IN ('sold','activated') THEN sale_price END),0) revenue, COALESCE(SUM(commission),0) commission,
+        COALESCE(SUM(CASE WHEN status IN ('sold','activated') THEN commit_price END),0) commit_sold,
         COALESCE(SUM(CASE WHEN status IN ('assigned','selling') THEN commit_price END),0) commit_left
         FROM sims WHERE agency_id=?""",(aid,)).fetchone()
     batches=con.execute('SELECT b.*,'+BATCH_PROGRESS+' FROM batches b WHERE b.agency_id=? ORDER BY b.id DESC',(aid,)).fetchall()
-    sales=con.execute("SELECT s.*,c.name customer_name,c.phone customer_phone,b.code batch_code FROM sims s LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN batches b ON b.id=s.batch_id WHERE s.agency_id=? AND s.status='sold' ORDER BY s.sold_at DESC LIMIT 50",(aid,)).fetchall()
+    sales=con.execute("SELECT s.*,c.name customer_name,c.phone customer_phone,b.code batch_code FROM sims s LEFT JOIN customers c ON c.id=s.customer_id LEFT JOIN batches b ON b.id=s.batch_id WHERE s.agency_id=? AND s.status IN ('sold','activated') ORDER BY s.sold_at DESC LIMIT 50",(aid,)).fetchall()
     money=con.execute('SELECT kind,SUM(amount) total FROM transactions WHERE agency_id=? GROUP BY kind',(aid,)).fetchall()
     tx=con.execute('SELECT * FROM transactions WHERE agency_id=? ORDER BY txn_date DESC,id DESC LIMIT 20',(aid,)).fetchall()
     accounts=con.execute('SELECT * FROM users WHERE agency_id=? ORDER BY id',(aid,)).fetchall()
@@ -429,7 +459,7 @@ def finance():
 @login_required
 def reports():
     u=current_user(); con=db(); clause,params=agency_filter('s')
-    rows=con.execute("SELECT a.name agency_name,COUNT(s.id) total,SUM(CASE WHEN s.status='sold' THEN 1 ELSE 0 END) sold,COALESCE(SUM(CASE WHEN s.status='sold' THEN s.sale_price ELSE 0 END),0) revenue,COALESCE(SUM(s.commission),0) commission FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id WHERE 1=1"+clause+' GROUP BY s.agency_id',params).fetchall()
+    rows=con.execute("SELECT a.name agency_name,COUNT(s.id) total,SUM(CASE WHEN s.status IN ('sold','activated') THEN 1 ELSE 0 END) sold,COALESCE(SUM(CASE WHEN s.status IN ('sold','activated') THEN s.sale_price ELSE 0 END),0) revenue,COALESCE(SUM(s.commission),0) commission FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id WHERE 1=1"+clause+' GROUP BY s.agency_id',params).fetchall()
     tx=con.execute('SELECT t.*,a.name agency_name FROM transactions t JOIN agencies a ON a.id=t.agency_id'+(' WHERE t.agency_id=?' if u['role']=='agency' else '')+' ORDER BY t.id DESC',([u['agency_id']] if u['role']=='agency' else [])).fetchall(); con.close(); return render_template('reports.html',rows=rows,tx=tx)
 
 @app.route('/export/<kind>.csv')
@@ -437,7 +467,8 @@ def reports():
 def export(kind):
     u=current_user(); con=db(); out=io.StringIO(); w=csv.writer(out); out.write('\ufeff')
     if kind=='sims':
-        clause,params=agency_filter('s'); rows=con.execute('SELECT s.phone,a.name,s.cost_price,s.list_price,s.commit_price,s.sale_price,s.commission,s.status,b.code,s.assigned_at,s.sold_at FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id LEFT JOIN batches b ON b.id=s.batch_id WHERE 1=1'+clause+' ORDER BY s.id',params); w.writerow(['Số SIM','Đại lý','Giá nhập','Giá niêm yết','Giá cam kết','Giá bán','Hoa hồng','Trạng thái','Đợt cấp','Ngày cấp','Ngày bán']); w.writerows(rows)
+        clause,params=agency_filter('s'); rows=con.execute('SELECT s.phone,a.name,s.cost_price,s.list_price,s.commit_price,s.sale_price,s.commission,s.status,b.code,s.assigned_at,s.sold_at,s.activated_at FROM sims s LEFT JOIN agencies a ON a.id=s.agency_id LEFT JOIN batches b ON b.id=s.batch_id WHERE 1=1'+clause+' ORDER BY s.id',params); w.writerow(['Số SIM','Đại lý','Giá nhập','Giá niêm yết','Giá cam kết','Giá bán','Hoa hồng','Trạng thái','Đợt cấp','Ngày cấp','Ngày bán','Ngày kích hoạt'])
+        w.writerows([*r[:7],STATUS_LABELS.get(r[7],r[7]),*r[8:]] for r in rows)
     elif kind=='finance' and u['role']=='admin':
         rows=con.execute('SELECT a.name,t.kind,t.amount,t.description,t.txn_date FROM transactions t JOIN agencies a ON a.id=t.agency_id ORDER BY t.id'); w.writerow(['Đại lý','Loại giao dịch','Số tiền','Nội dung','Ngày']); w.writerows(rows)
     else: con.close(); abort(403)
